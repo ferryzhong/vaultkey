@@ -1,0 +1,76 @@
+name: Build Linux AppImage
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-appimage:
+    # Build on Ubuntu 22.04 (glibc 2.35) so the resulting AppImage runs across
+    # Ubuntu 22.04+, Debian 12+, Fedora, Arch, Manjaro, openSUSE, and Linux Mint.
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri & AppImage dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Rust unit & security integration tests on Linux
+        working-directory: src-tauri
+        run: cargo test --locked -- --nocapture
+
+      - name: Build distro-agnostic Linux AppImage
+        env:
+          # Avoid FUSE requirement inside GitHub Actions runners when linuxdeploy runs
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npm run tauri -- build --bundles appimage
+
+      - name: Print built AppImage info & SHA-256
+        run: |
+          ls -lh src-tauri/target/release/bundle/appimage/*.AppImage
+          sha256sum src-tauri/target/release/bundle/appimage/*.AppImage
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VaultKey-Linux-x86_64-AppImage
+          path: src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 30
