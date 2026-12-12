@@ -28,6 +28,8 @@ import { StrengthMeter } from "../../components/PasswordDisplay";
 interface SettingsModalProps {
   open: boolean;
   isMobile?: boolean;
+  supportsContentProtection?: boolean;
+  supportsClipboardExclusion?: boolean;
   initialTab?: "security" | "password" | "sync";
   vaultPath: string | null;
   onClose: () => void;
@@ -62,6 +64,8 @@ const SHORTCUT_OPTIONS = [
 export function SettingsModal({
   open,
   isMobile = false,
+  supportsContentProtection = true,
+  supportsClipboardExclusion = true,
   initialTab = "security",
   vaultPath,
   onClose,
@@ -605,18 +609,27 @@ export function SettingsModal({
                     />
                   </label>
 
-                  <label className="flex items-center justify-between gap-3 p-3 rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-950/50 cursor-pointer">
+                  <label
+                    className={`flex items-center justify-between gap-3 p-3 rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-950/50 ${
+                      supportsContentProtection
+                        ? "cursor-pointer"
+                        : "opacity-60 cursor-not-allowed"
+                    }`}
+                  >
                     <div>
                       <div className="text-xs font-medium">
                         Protect window from screenshots &amp; screen capture
                       </div>
                       <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                        Blocks screenshot tools, screen recorders, and remote capture apps from viewing VaultKey (off by default).
+                        {supportsContentProtection
+                          ? "Blocks screenshot tools, screen recorders, and remote capture apps from viewing VaultKey (off by default)."
+                          : "Not enforced by Linux X11/Wayland display servers. Screen-capture blocking is supported on Windows, macOS, and Android."}
                       </div>
                     </div>
                     <input
                       type="checkbox"
-                      checked={prefs.content_protected}
+                      disabled={!supportsContentProtection}
+                      checked={supportsContentProtection && prefs.content_protected}
                       onChange={(e) =>
                         setPrefs((p) => ({
                           ...p,
@@ -626,6 +639,15 @@ export function SettingsModal({
                       className="w-4 h-4 accent-indigo-600 shrink-0"
                     />
                   </label>
+
+                  {!supportsClipboardExclusion && (
+                    <div className="flex items-start gap-2 p-3 rounded-xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>
+                        Linux desktop note: OS clipboard history exclusion is not universally enforced across X11/Wayland. If you run a clipboard manager (e.g. Klipper, CopyQ, GPaste), configure it to exclude VaultKey or disable history persistence.
+                      </span>
+                    </div>
+                  )}
 
                   <div className="space-y-1.5">
                     <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">

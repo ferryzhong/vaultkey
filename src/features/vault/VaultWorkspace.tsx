@@ -21,7 +21,7 @@ interface VaultWorkspaceProps {
   vaultPath: string | null;
   themeMode: ThemeMode;
   onCycleTheme: () => void;
-  onLocked: () => void;
+  onLocked: (silent?: boolean) => void;
   onNotify: (text: string, tone?: "success" | "error" | "info") => void;
 }
 
@@ -34,6 +34,8 @@ export function VaultWorkspace({
 }: VaultWorkspaceProps) {
   const [items, setItems] = useState<ItemSummary[]>([]);
   const [isMobile, setIsMobile] = useState(false);
+  const [supportsContentProtection, setSupportsContentProtection] = useState(true);
+  const [supportsClipboardExclusion, setSupportsClipboardExclusion] = useState(true);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [filter, setFilter] = useState<NavFilter>({ kind: "all" });
   const [searchQuery, setSearchQuery] = useState("");
@@ -182,7 +184,11 @@ export function VaultWorkspace({
     refreshItems();
     api
       .getPlatformInfo()
-      .then((info) => setIsMobile(info.is_mobile))
+      .then((info) => {
+        setIsMobile(info.is_mobile);
+        setSupportsContentProtection(info.supports_content_protection);
+        setSupportsClipboardExclusion(info.supports_clipboard_history_exclusion);
+      })
       .catch(() => {});
     api
       .getGDriveStatus()
@@ -244,7 +250,7 @@ export function VaultWorkspace({
             setSelectedId(null);
             setSelectedItem(null);
             setEditingItem(null);
-            onLocked();
+            onLocked(true);
           }
         })
         .catch(() => {});
@@ -549,6 +555,8 @@ export function VaultWorkspace({
       <SettingsModal
         open={settingsOpen}
         isMobile={isMobile}
+        supportsContentProtection={supportsContentProtection}
+        supportsClipboardExclusion={supportsClipboardExclusion}
         initialTab={settingsInitialTab}
         vaultPath={vaultPath}
         onClose={() => setSettingsOpen(false)}

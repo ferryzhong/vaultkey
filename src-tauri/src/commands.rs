@@ -21,8 +21,8 @@ use crate::gdrive::{
     download_remote_vault, ensure_valid_access_token, ensure_vaultkey_folder,
     exchange_code_for_tokens, extract_code_from_manual_input, fetch_user_email, find_remote_vault,
     generate_oauth_state, generate_pkce_verifier, load_gdrive_config, load_pending_oauth,
-    pkce_challenge_s256, save_gdrive_config, save_pending_oauth, upload_remote_vault,
-    validate_client_id, validate_proxy_url, validate_remote_filename, wait_for_loopback_code,
+    pkce_challenge_s256, resolve_proxy_url_update, save_gdrive_config, save_pending_oauth,
+    upload_remote_vault, validate_client_id, validate_remote_filename, wait_for_loopback_code,
     GDriveStatus, GDriveSyncResult, LoopbackWaitError, PendingOAuthSession,
     PENDING_OAUTH_TTL_SECS,
 };
@@ -41,13 +41,17 @@ use crate::totp::{generate_totp_now, parse_totp_input, TotpCode};
 #[cfg(desktop)]
 use crate::tray::apply_global_shortcut_with_fallback;
 use crate::vault::{
-    atomic_write_file, now_unix_secs, read_bounded_vault_bytes, write_rolling_backup, ItemSummary,
-    UnlockedVault, VaultItem, VaultSettings, MAX_ROLLING_BACKUPS, MAX_VAULT_FILE_BYTES,
+    atomic_write_file, ensure_private_dir, now_unix_secs, read_bounded_vault_bytes,
+    write_rolling_backup, ItemSummary, UnlockedVault, VaultItem, VaultSettings,
+    MAX_ROLLING_BACKUPS, MAX_VAULT_FILE_BYTES,
 };
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PlatformInfo {
     pub is_mobile: bool,
+    pub os: String,
+    pub supports_content_protection: bool,
+    pub supports_clipboard_history_exclusion: bool,
     pub default_vault_dir: Option<String>,
 }
 
@@ -78,9 +82,76 @@ fn read_bounded_csv(path: &Path) -> Result<Zeroizing<String>, VaultError> {
 }
 
 fn app_data_dir(app: &AppHandle) -> Result<PathBuf, VaultError> {
-    app.path()
+    let dir = app
+        .path()
         .app_local_data_dir()
-        .map_err(|e| VaultError::InvalidInput(format!("Unable to resolve app data dir: {e}")))
+        .map_err(|e| VaultError::InvalidInput(format!("Unable to resolve app data dir: {e}")))?;
+    let _ = ensure_private_dir(&dir);
+    Ok(dir)
+}
+
+fn has_pmvault_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("pmvault"))
+        .unwrap_or(false)
+}
+
+/// Validates and normalizes the target path for `create_vault`:
+/// - On mobile relative names, enforces safe ASCII filenames under `vaults/` (blocks `..`, `.`).
+/// - Always enforces the `.pmvault` extension (rejects arbitrary non-`.pmvault` extensions).
+pub fn resolve_create_vault_path(
+    raw: &str,
+    is_mobile: bool,
+    mobile_vaults_dir: Option<&Path>,
+) -> Result<PathBuf, VaultError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(VaultError::InvalidInput("Vault path is required".into()));
+    }
+
+    if is_mobile && !trimmed.contains('/') && !trimmed.contains('\\') {
+        let safe_name = validate_remote_filename(trimmed)?;
+        let vaults_dir = mobile_vaults_dir.ok_or_else(|| {
+            VaultError::InvalidInput("Unable to resolve mobile vaults directory".into())
+        })?;
+        let candidate = vaults_dir.join(&safe_name);
+        if candidate.parent() != Some(vaults_dir) {
+            return Err(VaultError::InvalidInput("Invalid vault file name".into()));
+        }
+        return Ok(candidate);
+    }
+
+    let mut path = PathBuf::from(trimmed);
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err(VaultError::InvalidInput("Invalid vault file path".into()));
+    };
+    if file_name == "." || file_name == ".." {
+        return Err(VaultError::InvalidInput("Invalid vault file path".into()));
+    }
+    if path.extension().is_none() {
+        path.set_extension("pmvault");
+    } else if !has_pmvault_extension(&path) {
+        return Err(VaultError::InvalidInput(
+            "Vault files must use the .pmvault extension".into(),
+        ));
+    }
+    Ok(path)
+}
+
+/// Validates that `unlock_vault` targets a `.pmvault` file path.
+pub fn validate_open_vault_path(raw: &str) -> Result<PathBuf, VaultError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(VaultError::InvalidInput("Vault path is required".into()));
+    }
+    let path = PathBuf::from(trimmed);
+    if !has_pmvault_extension(&path) {
+        return Err(VaultError::InvalidInput(
+            "Selected file must have a .pmvault extension".into(),
+        ));
+    }
+    Ok(path)
 }
 
 fn backup_dir(app: &AppHandle) -> Option<PathBuf> {
@@ -99,6 +170,18 @@ pub fn get_platform_info(app: AppHandle) -> PlatformInfo {
         .map(|d| d.join("vaults").to_string_lossy().into_owned());
     PlatformInfo {
         is_mobile: cfg!(mobile),
+        os: std::env::consts::OS.to_string(),
+        supports_content_protection: cfg!(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "android",
+            target_os = "ios"
+        )),
+        supports_clipboard_history_exclusion: cfg!(any(
+            target_os = "windows",
+            target_os = "android",
+            target_os = "ios"
+        )),
         default_vault_dir,
     }
 }
@@ -256,19 +339,16 @@ pub async fn create_vault(
     master_password: String,
 ) -> Result<VaultStatus, VaultError> {
     let _kdf_permit = state.try_acquire_kdf()?;
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err(VaultError::InvalidInput("Vault path is required".into()));
-    }
     validate_master_password_policy(&master_password)?;
-    let mut vault_path = if cfg!(mobile) && !trimmed.contains('/') && !trimmed.contains('\\') {
-        app_data_dir(&app)?.join("vaults").join(trimmed)
+    let mobile_vaults_dir = if cfg!(mobile) {
+        let dir = app_data_dir(&app)?.join("vaults");
+        ensure_private_dir(&dir)?;
+        Some(dir)
     } else {
-        PathBuf::from(trimmed)
+        None
     };
-    if vault_path.extension().is_none() {
-        vault_path.set_extension("pmvault");
-    }
+    let vault_path =
+        resolve_create_vault_path(&path, cfg!(mobile), mobile_vaults_dir.as_deref())?;
 
     let pw = Zeroizing::new(master_password.into_bytes());
     let path_for_create = vault_path.clone();
@@ -297,11 +377,7 @@ pub async fn unlock_vault(
     master_password: String,
 ) -> Result<VaultStatus, VaultError> {
     let _kdf_permit = state.try_acquire_kdf()?;
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err(VaultError::InvalidInput("Vault path is required".into()));
-    }
-    let vault_path = PathBuf::from(trimmed);
+    let vault_path = validate_open_vault_path(&path)?;
     let pw = Zeroizing::new(master_password.into_bytes());
     let path_for_open = vault_path.clone();
 
@@ -926,7 +1002,7 @@ pub async fn import_vault_file(app: AppHandle) -> Result<Option<String>, VaultEr
         validate_envelope_bytes(&bytes)?;
 
         let vaults_dir = dir.join("vaults");
-        fs::create_dir_all(&vaults_dir)?;
+        ensure_private_dir(&vaults_dir)?;
 
         let incoming_sha = sha256_hex(&bytes);
         let mut dest = vaults_dir.join(format!("{stem}.pmvault"));
@@ -1105,12 +1181,13 @@ pub fn save_gdrive_settings(
     }
 
     if let Some(secret) = client_secret {
+        let secret = Zeroizing::new(secret);
         let s = secret.trim().to_string();
         cfg.client_secret = if s.is_empty() { None } else { Some(s) };
     }
 
     if let Some(raw_proxy) = proxy_url {
-        cfg.proxy_url = validate_proxy_url(&raw_proxy)?;
+        cfg.proxy_url = resolve_proxy_url_update(&raw_proxy, cfg.proxy_url.as_deref())?;
     }
 
     if cfg.remote_filename != filename {
@@ -1142,12 +1219,13 @@ pub async fn start_gdrive_auth(
         None => validate_remote_filename(&initial_cfg.remote_filename)?,
     };
     let valid_proxy = match proxy_url {
-        Some(raw) => validate_proxy_url(&raw)?,
+        Some(raw) => resolve_proxy_url_update(&raw, initial_cfg.proxy_url.as_deref())?,
         None => initial_cfg.proxy_url.clone(),
     };
 
     let effective_secret: Option<Zeroizing<String>> = match client_secret {
         Some(raw) => {
+            let raw = Zeroizing::new(raw);
             let trimmed = raw.trim().to_string();
             if trimmed.is_empty() {
                 None
@@ -1281,7 +1359,13 @@ pub async fn complete_gdrive_auth_manual(
     // transient network errors never destroy the active sign-in session.
     let auth_code = extract_code_from_manual_input(&callback_input, &pending.state)?;
     let effective_proxy = match proxy_url {
-        Some(raw) => validate_proxy_url(&raw)?,
+        Some(raw) => {
+            let existing = pending
+                .proxy_url
+                .clone()
+                .or_else(|| load_gdrive_config(&dir).proxy_url.clone());
+            resolve_proxy_url_update(&raw, existing.as_deref())?
+        }
         None => pending
             .proxy_url
             .clone()
@@ -1388,7 +1472,7 @@ pub async fn pull_vault_from_gdrive(
     }
 
     let vaults_dir = dir.join("vaults");
-    fs::create_dir_all(&vaults_dir)?;
+    ensure_private_dir(&vaults_dir)?;
     let dest = vaults_dir.join(&remote_filename);
 
     if dest.exists() {
@@ -1750,6 +1834,7 @@ pub fn update_app_preferences(
             &prefs.global_shortcut,
             Some(&prev_prefs.global_shortcut),
         )?;
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some(window) = app.get_webview_window("main") {
             window
                 .set_content_protected(prefs.content_protected)
@@ -1781,4 +1866,46 @@ pub fn generate_password(options: PasswordOptions) -> Result<GeneratedPassword, 
 pub fn check_password_strength(password: String) -> StrengthReport {
     let pw = Zeroizing::new(password);
     estimate_password_strength(&pw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_vault_path_blocks_mobile_traversal_and_non_pmvault_extensions() {
+        let vaults_dir = PathBuf::from("/data/user/0/com.vaultkey.app/vaults");
+
+        // Mobile relative traversal & hidden dotfiles must be rejected
+        assert!(resolve_create_vault_path("..", true, Some(&vaults_dir)).is_err());
+        assert!(resolve_create_vault_path(".", true, Some(&vaults_dir)).is_err());
+        assert!(resolve_create_vault_path(".hidden", true, Some(&vaults_dir)).is_err());
+        assert!(resolve_create_vault_path("bad name!.pmvault", true, Some(&vaults_dir)).is_err());
+
+        // Valid mobile name gets normalized into vaults_dir with .pmvault suffix
+        assert_eq!(
+            resolve_create_vault_path("personal", true, Some(&vaults_dir)).unwrap(),
+            vaults_dir.join("personal.pmvault")
+        );
+
+        // Desktop arbitrary extension must be rejected
+        assert!(resolve_create_vault_path("/tmp/evil.sh", false, None).is_err());
+        assert!(resolve_create_vault_path("/tmp/notes.txt", false, None).is_err());
+        assert!(resolve_create_vault_path("..", false, None).is_err());
+
+        // Desktop missing extension appends .pmvault; valid .pmvault passes
+        assert_eq!(
+            resolve_create_vault_path("/tmp/myvault", false, None).unwrap(),
+            PathBuf::from("/tmp/myvault.pmvault")
+        );
+        assert_eq!(
+            resolve_create_vault_path("/tmp/myvault.pmvault", false, None).unwrap(),
+            PathBuf::from("/tmp/myvault.pmvault")
+        );
+
+        // unlock_vault must also require .pmvault extension
+        assert!(validate_open_vault_path("/etc/passwd").is_err());
+        assert!(validate_open_vault_path("/tmp/other.json").is_err());
+        assert!(validate_open_vault_path("/tmp/personal.pmvault").is_ok());
+    }
 }

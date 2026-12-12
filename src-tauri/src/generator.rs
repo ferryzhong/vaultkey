@@ -2,6 +2,7 @@ use std::fmt;
 
 use rand::{rngs::OsRng, seq::SliceRandom, Rng};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::VaultError;
 
@@ -120,9 +121,10 @@ pub struct StrengthReport {
     pub label: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct GeneratedPassword {
     pub value: String,
+    #[zeroize(skip)]
     pub strength: StrengthReport,
 }
 

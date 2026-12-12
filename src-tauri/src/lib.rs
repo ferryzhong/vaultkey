@@ -40,10 +40,15 @@ pub fn run() {
         .manage(AppState::new())
         .setup(|app| {
             // Load desktop preferences (tray, lock-on-hide, screen-capture protection & hotkey)
+            // and proactively clean up any expired abandoned pending_oauth.json from disk.
             let prefs = app
                 .path()
                 .app_local_data_dir()
-                .map(|d| load_preferences(&d))
+                .map(|d| {
+                    let _ = vault::ensure_private_dir(&d);
+                    gdrive::cleanup_expired_pending_oauth(&d);
+                    load_preferences(&d)
+                })
                 .unwrap_or_default();
 
             let state = app.state::<AppState>();
@@ -59,6 +64,7 @@ pub fn run() {
             {
                 let _ = tray::setup_tray(app.handle());
                 let _ = tray::apply_global_shortcut(app.handle(), &prefs.global_shortcut);
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.set_content_protected(prefs.content_protected);
                 }

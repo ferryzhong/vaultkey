@@ -2,12 +2,12 @@ use std::fmt;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256, Sha512};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::VaultError;
 use crate::vault::{now_unix_secs, TotpConfig};
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]
 pub struct TotpCode {
     pub code: String,
     pub remaining_seconds: u64,
@@ -83,34 +83,32 @@ pub fn parse_totp_input(raw: &str) -> Result<TotpConfig, VaultError> {
             .map(|(_, q)| q)
             .ok_or_else(|| VaultError::InvalidInput("Invalid otpauth:// URI (missing query)".into()))?;
 
-        for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                let key = k.to_ascii_lowercase();
-                let val = v.trim();
-                match key.as_str() {
-                    "secret" => secret = val.to_string(),
-                    "digits" => {
-                        if let Ok(d) = val.parse::<u32>() {
-                            if d == 6 || d == 8 {
-                                digits = d;
-                            }
+        for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+            let key = k.to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "secret" => secret = val.to_string(),
+                "digits" => {
+                    if let Ok(d) = val.parse::<u32>() {
+                        if d == 6 || d == 8 {
+                            digits = d;
                         }
                     }
-                    "period" => {
-                        if let Ok(p) = val.parse::<u64>() {
-                            if (10..=120).contains(&p) {
-                                period = p;
-                            }
-                        }
-                    }
-                    "algorithm" => {
-                        let up = val.to_ascii_uppercase();
-                        if matches!(up.as_str(), "SHA1" | "SHA256" | "SHA512") {
-                            algorithm = up;
-                        }
-                    }
-                    _ => {}
                 }
+                "period" => {
+                    if let Ok(p) = val.parse::<u64>() {
+                        if (10..=120).contains(&p) {
+                            period = p;
+                        }
+                    }
+                }
+                "algorithm" => {
+                    let up = val.to_ascii_uppercase();
+                    if matches!(up.as_str(), "SHA1" | "SHA256" | "SHA512") {
+                        algorithm = up;
+                    }
+                }
+                _ => {}
             }
         }
         if secret.is_empty() {
@@ -332,5 +330,12 @@ mod tests {
             parse_totp_input("otpauth://hotp/Example:user?secret=JBSWY3DPEHPK3PXP&counter=1"),
             Err(VaultError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn decodes_percent_encoded_otpauth_secret() {
+        let uri = "otpauth://totp/Example:user?secret=JBSW%20Y3DP%20EHPK%203PXP%3D%3D&digits=6&period=30";
+        let cfg = parse_totp_input(uri).unwrap();
+        assert_eq!(cfg.secret, "JBSWY3DPEHPK3PXP");
     }
 }

@@ -16,7 +16,9 @@ use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::VaultError;
-use crate::vault::{atomic_write_file, now_unix_secs, MergeSummary, MAX_VAULT_FILE_BYTES};
+use crate::vault::{
+    atomic_write_file, ensure_private_dir, now_unix_secs, MergeSummary, MAX_VAULT_FILE_BYTES,
+};
 
 const GDRIVE_CONFIG_FILENAME: &str = "gdrive_sync.json";
 const PENDING_OAUTH_FILENAME: &str = "pending_oauth.json";
@@ -191,7 +193,11 @@ impl GDriveConfig {
             synced_vault_id: self.synced_vault_id.clone(),
             last_synced_at: self.last_synced_at,
             has_pending_oauth: false,
-            proxy_url: self.proxy_url.clone().unwrap_or_default(),
+            proxy_url: self
+                .proxy_url
+                .as_deref()
+                .map(redact_proxy_url_credentials)
+                .unwrap_or_default(),
         }
     }
 
@@ -524,6 +530,7 @@ pub fn save_pending_oauth(
     app_data_dir: &Path,
     session: &PendingOAuthSession,
 ) -> Result<(), VaultError> {
+    ensure_private_dir(app_data_dir)?;
     let bytes = Zeroizing::new(
         serde_json::to_vec(session)
             .map_err(|e| VaultError::Sync(format!("Failed to serialize pending OAuth state: {e}")))?,
@@ -557,11 +564,24 @@ pub fn load_pending_oauth(app_data_dir: &Path) -> Option<PendingOAuthSession> {
     Some(session)
 }
 
+/// Proactively removes any expired or corrupted `pending_oauth.json` left behind on disk
+/// from an abandoned OAuth sign-in flow.
+pub fn cleanup_expired_pending_oauth(app_data_dir: &Path) {
+    let path = pending_oauth_path(app_data_dir);
+    if !path.exists() {
+        return;
+    }
+    if load_pending_oauth(app_data_dir).is_none() {
+        let _ = fs::remove_file(&path);
+    }
+}
+
 pub fn delete_pending_oauth(app_data_dir: &Path) {
     let _ = fs::remove_file(pending_oauth_path(app_data_dir));
 }
 
 pub fn save_gdrive_config(app_data_dir: &Path, cfg: &GDriveConfig) -> Result<(), VaultError> {
+    ensure_private_dir(app_data_dir)?;
     let bytes = Zeroizing::new(
         serde_json::to_vec_pretty(cfg)
             .map_err(|e| VaultError::Sync(format!("Failed to serialize Google Drive config: {e}")))?,
@@ -642,6 +662,76 @@ pub fn validate_proxy_url(raw: &str) -> Result<Option<String>, VaultError> {
         ));
     }
     Ok(Some(normalized))
+}
+
+/// Redacts any embedded password (and userinfo password) in a proxy URL before sending
+/// status metadata to the frontend UI (including on the locked screen).
+pub fn redact_proxy_url_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let Ok(mut parsed) = Url::parse(&normalized) else {
+        return String::new();
+    };
+    if parsed.password().is_none() {
+        return trimmed.to_string();
+    }
+    let _ = parsed.set_password(Some("***"));
+    let mut rendered: String = parsed.into();
+    if !trimmed.ends_with('/') && rendered.ends_with('/') {
+        rendered.pop();
+    }
+    rendered
+}
+
+/// Resolves an incoming proxy URL from the UI against the stored value so an unchanged
+/// redacted placeholder (`http://user:***@host:port`) preserves the real stored credentials.
+pub fn resolve_proxy_url_update(
+    incoming_raw: &str,
+    existing: Option<&str>,
+) -> Result<Option<String>, VaultError> {
+    let trimmed = incoming_raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Some(cur) = existing {
+        if redact_proxy_url_credentials(cur) == trimmed {
+            return Ok(Some(cur.to_string()));
+        }
+    }
+    validate_proxy_url(trimmed)
+}
+
+/// Strips embedded URL credentials (`scheme://user:pass@host`) from diagnostic error strings.
+pub fn sanitize_url_secrets_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("://") {
+        let after_scheme_start = idx + 3;
+        out.push_str(&rest[..after_scheme_start]);
+        rest = &rest[after_scheme_start..];
+
+        // Inspect authority portion up to next delimiter
+        let auth_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | ')' | '"' | '\''))
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("[REDACTED]@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[auth_end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn validate_drive_id(id: &str) -> Result<(), VaultError> {
@@ -990,7 +1080,8 @@ fn format_reqwest_error(context: &str, err: &reqwest::Error) -> VaultError {
         detail.push_str(&s.to_string());
         source = s.source();
     }
-    VaultError::Sync(format!("{context}: {detail}"))
+    let safe_detail = sanitize_url_secrets_in_text(&detail);
+    VaultError::Sync(format!("{context}: {safe_detail}"))
 }
 
 /// Reads the live Android system / VPN HTTP proxy synced by `MainActivity.kt`
@@ -1664,6 +1755,64 @@ mod tests {
             Some("socks5h://127.0.0.1:10808")
         );
         assert_eq!(parse_windows_proxy_server("   "), None);
+    }
+
+    #[test]
+    fn proxy_url_credentials_are_redacted_in_status_and_error_chains() {
+        let mut cfg = GDriveConfig::default();
+        cfg.proxy_url = Some("http://alice:TopSecretPass99@127.0.0.1:8080".into());
+
+        let status = cfg.to_status();
+        assert!(!status.proxy_url.contains("TopSecretPass99"));
+        assert_eq!(status.proxy_url, "http://alice:***@127.0.0.1:8080");
+
+        // Resubmitting the unchanged redacted string preserves the real stored credentials
+        let preserved = resolve_proxy_url_update(&status.proxy_url, cfg.proxy_url.as_deref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(preserved, "http://alice:TopSecretPass99@127.0.0.1:8080");
+
+        // Plain proxy without credentials passes through unchanged
+        assert_eq!(
+            redact_proxy_url_credentials("socks5h://127.0.0.1:10808"),
+            "socks5h://127.0.0.1:10808"
+        );
+
+        // Error text sanitizer strips embedded proxy credentials
+        let err_msg = "error connecting via proxy (http://alice:TopSecretPass99@127.0.0.1:8080): connection refused";
+        let sanitized = sanitize_url_secrets_in_text(err_msg);
+        assert!(!sanitized.contains("TopSecretPass99"));
+        assert!(!sanitized.contains("alice:"));
+        assert!(sanitized.contains("http://[REDACTED]@127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn cleanup_expired_pending_oauth_removes_stale_and_preserves_fresh() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let fresh = PendingOAuthSession {
+            code_verifier: "v".into(),
+            state: "s".into(),
+            redirect_uri: "http://127.0.0.1:12345/oauth2callback".into(),
+            client_id: "cid".into(),
+            client_secret: None,
+            remote_filename: "personal.pmvault".into(),
+            proxy_url: None,
+            created_at: now_unix_secs(),
+        };
+        save_pending_oauth(dir.path(), &fresh).unwrap();
+        cleanup_expired_pending_oauth(dir.path());
+        assert!(pending_oauth_path(dir.path()).exists());
+
+        let mut expired = fresh.clone();
+        expired.created_at = now_unix_secs() - PENDING_OAUTH_TTL_SECS - 30;
+        save_pending_oauth(dir.path(), &expired).unwrap();
+        cleanup_expired_pending_oauth(dir.path());
+        assert!(!pending_oauth_path(dir.path()).exists());
+
+        // Corrupted file is also cleaned up
+        fs::write(pending_oauth_path(dir.path()), b"corrupt-json").unwrap();
+        cleanup_expired_pending_oauth(dir.path());
+        assert!(!pending_oauth_path(dir.path()).exists());
     }
 
     #[cfg(windows)]

@@ -49,6 +49,9 @@ export interface ItemSummary {
 
 export interface PlatformInfo {
   is_mobile: boolean;
+  os: string;
+  supports_content_protection: boolean;
+  supports_clipboard_history_exclusion: boolean;
   default_vault_dir: string | null;
 }
 

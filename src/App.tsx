@@ -61,9 +61,11 @@ export default function App() {
           vaultPath={status.vault_path}
           themeMode={mode}
           onCycleTheme={cycleTheme}
-          onLocked={() => {
+          onLocked={(silent?: boolean) => {
             setStatus({ unlocked: false, vault_path: null, item_count: 0 });
-            notify("Vault locked", "info");
+            if (!silent) {
+              notify("Vault locked", "info");
+            }
           }}
           onNotify={notify}
         />

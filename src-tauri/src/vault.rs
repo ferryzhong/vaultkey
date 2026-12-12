@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -492,8 +492,20 @@ pub fn read_bounded_vault_bytes(path: &Path) -> Result<Vec<u8>, VaultError> {
     Ok(fs::read(path)?)
 }
 
-/// Atomically writes bytes to `target_path` by writing to a sibling `.tmp` file,
-/// syncing to disk, and renaming over the destination.
+/// Ensures `dir` exists and restricts its permissions to owner-only (`0700`) on Unix.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), VaultError> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Atomically writes bytes to `target_path` by creating a sibling `.tmp` file with
+/// owner-only (`0600`) permissions on Unix (avoiding umask TOCTOU), syncing to disk,
+/// and renaming over the destination.
 pub fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let parent = target_path.parent().ok_or_else(|| {
         VaultError::InvalidInput("Vault path must have a valid parent directory".into())
@@ -507,12 +519,14 @@ pub fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), VaultEr
     let tmp_path = parent.join(format!("{}.tmp.{}", file_name, Uuid::new_v4()));
 
     {
-        let mut file = File::create(&tmp_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
@@ -567,13 +581,8 @@ pub fn write_rolling_backup(
             "Invalid backup directory derived from vault_id".into(),
         ));
     }
-    fs::create_dir_all(&vault_backup_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(backup_dir, fs::Permissions::from_mode(0o700));
-        let _ = fs::set_permissions(&vault_backup_dir, fs::Permissions::from_mode(0o700));
-    }
+    ensure_private_dir(backup_dir)?;
+    ensure_private_dir(&vault_backup_dir)?;
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1309,5 +1318,26 @@ mod tests {
         assert_eq!(ab.items, ba.items);
         assert_eq!(ab.deleted_items, ba.deleted_items);
         assert_eq!(ab.settings, ba.settings);
+    }
+
+    #[test]
+    fn atomic_write_and_private_dir_create_files_securely() {
+        let dir = TempDir::new().unwrap();
+        let priv_dir = dir.path().join("private_vaults");
+        ensure_private_dir(&priv_dir).unwrap();
+        assert!(priv_dir.is_dir());
+
+        let target = priv_dir.join("secret.pmvault");
+        atomic_write_file(&target, b"encrypted-payload").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"encrypted-payload");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
     }
 }
